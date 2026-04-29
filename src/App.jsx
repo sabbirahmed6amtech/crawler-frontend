@@ -55,7 +55,7 @@ function NumberField({ label, name, value, onChange, hint }) {
 
 export default function App() {
   const [config, setConfig] = useState(DEFAULT_CONFIG);
-  const [phase, setPhase] = useState("form"); // form | running | done | error
+  const [phase, setPhase] = useState("form"); // form | running | stopping | done | error
   const [jobId, setJobId] = useState(null);
   const [logs, setLogs] = useState([]);
   const [stats, setStats] = useState(null);
@@ -118,10 +118,17 @@ export default function App() {
     };
   }
 
-  function handleStop() {
-    esRef.current?.close();
-    setPhase("error");
-    setLogs((l) => [...l, "⚠️  Stopped by user."]);
+  async function handleStop() {
+    if (!jobId) return;
+    setPhase("stopping");
+    setLogs((l) => [...l, "🛑  Stop requested — saving partial report…"]);
+    try {
+      await fetch(`${API_BASE}/api/crawl/${jobId}/stop`, { method: "POST" });
+      // SSE stream stays open — crawler finishes current page then emits done
+    } catch {
+      esRef.current?.close();
+      setPhase("error");
+    }
   }
 
   function handleReset() {
@@ -203,20 +210,26 @@ export default function App() {
           </form>
         )}
 
-        {(phase === "running" || phase === "done" || phase === "error") && (
+        {(phase === "running" || phase === "stopping" || phase === "done" || phase === "error") && (
           <div className="run-layout">
             <div className="run-header">
               <div className="run-status">
-                {phase === "running" && <span className="status-dot status-dot--running" />}
+                {(phase === "running" || phase === "stopping") && <span className="status-dot status-dot--running" />}
                 {phase === "done" && <span className="status-dot status-dot--done" />}
                 {phase === "error" && <span className="status-dot status-dot--error" />}
                 <span className="run-status-text">
-                  {phase === "running" ? "Crawling…" : phase === "done" ? "Complete" : "Stopped / Error"}
+                  {phase === "running" ? "Crawling…"
+                    : phase === "stopping" ? "Stopping — saving report…"
+                    : phase === "done" ? "Complete"
+                    : "Stopped / Error"}
                 </span>
               </div>
               <div className="run-actions">
                 {phase === "running" && (
                   <button className="btn btn--danger" onClick={handleStop}>Stop</button>
+                )}
+                {phase === "stopping" && (
+                  <button className="btn btn--danger" disabled style={{ opacity: 0.5 }}>Stopping…</button>
                 )}
                 {phase === "done" && (
                   <button className="btn btn--primary" onClick={openReport}>Open report ↗</button>
