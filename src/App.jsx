@@ -61,11 +61,15 @@ export default function App() {
   const [stats, setStats] = useState(null);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const logsEndRef = useRef(null);
-  const esRef = useRef(null);
+  const pollRef = useRef(null);   // holds the setInterval id
+  const cursorRef = useRef(0);    // tracks last log line index received
 
   useEffect(() => {
     logsEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [logs]);
+
+  // Clean up polling on unmount
+  useEffect(() => () => stopPolling(), []);
 
   function handleChange(e) {
     const { name, value, type } = e.target;
@@ -76,6 +80,7 @@ export default function App() {
     e.preventDefault();
     setLogs([]);
     setStats(null);
+    cursorRef.current = 0;
     setPhase("running");
 
     try {
@@ -87,95 +92,82 @@ export default function App() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Failed to start");
       setJobId(data.id);
-      subscribeToJob(data.id);
+      startPolling(data.id);
     } catch (err) {
       setLogs(["Error: " + err.message]);
       setPhase("error");
     }
   }
 
-  function subscribeToJob(id) {
-    let errorCount = 0;
-
-    function connect() {
-      const es = new EventSource(`${API_BASE}/api/crawl/${id}/stream`);
-      esRef.current = es;
-
-      es.onmessage = (e) => {
-        errorCount = 0; // reset on successful message
-        const data = JSON.parse(e.data);
-        if (data.type === "progress") {
-          setLogs((l) => [...l, data.message]);
-        } else if (data.type === "done") {
-          setStats(data.stats);
-          setPhase("done");
-          es.close();
-        } else if (data.type === "error") {
-          setPhase("error");
-          es.close();
-        }
-      };
-
-      es.onerror = () => {
-        es.close();
-        errorCount++;
-        if (errorCount >= 3) {
-          // 3 consecutive failures — poll for report instead
-          setLogs((l) => [...l, "⚠️  Connection lost — checking for report…"]);
-          pollForReport(id);
-        } else {
-          // Transient error — reconnect after 2s
-          setTimeout(connect, 2000);
-        }
-      };
-    }
-
-    connect();
+  function startPolling(id) {
+    stopPolling(); // clear any existing
+    pollRef.current = setInterval(() => pollJob(id), 1500);
   }
 
-  async function pollForReport(id) {
-    for (let i = 0; i < 10; i++) {
-      await new Promise((r) => setTimeout(r, 3000));
-      try {
-        const res = await fetch(`${API_BASE}/api/crawl/${id}/status`);
-        const data = await res.json();
-        if (data.status === "done" || data.status === "stopped") {
-          setStats(data.stats);
-          setPhase("done");
-          return;
-        } else if (data.status === "error") {
-          setPhase("error");
-          return;
-        }
-      } catch { /* keep polling */ }
+  function stopPolling() {
+    if (pollRef.current) {
+      clearInterval(pollRef.current);
+      pollRef.current = null;
     }
-    setPhase("error");
+  }
+
+  async function pollJob(id) {
+    try {
+      const res = await fetch(`${API_BASE}/api/crawl/${id}/poll?since=${cursorRef.current}`);
+      if (!res.ok) return; // transient error — keep polling
+
+      const data = await res.json();
+
+      // Append any new log lines
+      if (data.lines && data.lines.length > 0) {
+        setLogs((l) => [...l, ...data.lines]);
+        cursorRef.current = data.cursor;
+      }
+
+      // Check terminal states
+      if (data.status === "done" || data.status === "stopped") {
+        stopPolling();
+        setStats(data.stats);
+        setPhase("done");
+      } else if (data.status === "error") {
+        stopPolling();
+        // Still try to fetch whatever report exists
+        setStats(data.stats);
+        setPhase("error");
+      }
+    } catch {
+      // Network blip — keep polling, don't give up
+    }
   }
 
   async function handleStop() {
     if (!jobId) return;
     setPhase("stopping");
-    setLogs((l) => [...l, "🛑  Stop requested — saving partial report…"]);
+    setLogs((l) => [...l, "🛑  Stop requested — finishing current page then saving report…"]);
     try {
       await fetch(`${API_BASE}/api/crawl/${jobId}/stop`, { method: "POST" });
-      // SSE stream stays open — crawler finishes current page then emits done
+      // Keep polling — crawler will finish and set status to "stopped"
+      // pollJob will catch it and call setPhase("done")
     } catch {
-      esRef.current?.close();
+      stopPolling();
       setPhase("error");
     }
   }
 
   function handleReset() {
-    esRef.current?.close();
+    stopPolling();
     setPhase("form");
     setLogs([]);
     setStats(null);
     setJobId(null);
+    cursorRef.current = 0;
   }
 
   function openReport() {
     window.open(`${API_BASE}/api/crawl/${jobId}/report`, "_blank");
   }
+
+  const isActive = phase === "running" || phase === "stopping";
 
   return (
     <div className="app">
@@ -244,18 +236,18 @@ export default function App() {
           </form>
         )}
 
-        {(phase === "running" || phase === "stopping" || phase === "done" || phase === "error") && (
+        {(isActive || phase === "done" || phase === "error") && (
           <div className="run-layout">
             <div className="run-header">
               <div className="run-status">
-                {(phase === "running" || phase === "stopping") && <span className="status-dot status-dot--running" />}
+                {isActive && <span className="status-dot status-dot--running" />}
                 {phase === "done" && <span className="status-dot status-dot--done" />}
                 {phase === "error" && <span className="status-dot status-dot--error" />}
                 <span className="run-status-text">
-                  {phase === "running" ? "Crawling…"
-                    : phase === "stopping" ? "Stopping — saving report…"
-                    : phase === "done" ? "Complete"
-                    : "Stopped / Error"}
+                  {phase === "running"  ? "Crawling…"
+                  : phase === "stopping" ? "Stopping — saving report…"
+                  : phase === "done"    ? "Complete"
+                  : "Error"}
                 </span>
               </div>
               <div className="run-actions">
@@ -267,6 +259,9 @@ export default function App() {
                 )}
                 {phase === "done" && (
                   <button className="btn btn--primary" onClick={openReport}>Open report ↗</button>
+                )}
+                {phase === "error" && jobId && (
+                  <button className="btn btn--primary" onClick={openReport}>Open partial report ↗</button>
                 )}
                 <button className="btn btn--ghost" onClick={handleReset}>New crawl</button>
               </div>
@@ -289,9 +284,7 @@ export default function App() {
                   {line}
                 </div>
               ))}
-              {phase === "running" && (
-                <div className="log-line log-line--pulse">●</div>
-              )}
+              {isActive && <div className="log-line log-line--pulse">●</div>}
               <div ref={logsEndRef} />
             </div>
           </div>
