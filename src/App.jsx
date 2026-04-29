@@ -95,27 +95,61 @@ export default function App() {
   }
 
   function subscribeToJob(id) {
-    const es = new EventSource(`${API_BASE}/api/crawl/${id}/stream`);
-    esRef.current = es;
+    let errorCount = 0;
 
-    es.onmessage = (e) => {
-      const data = JSON.parse(e.data);
-      if (data.type === "progress") {
-        setLogs((l) => [...l, data.message]);
-      } else if (data.type === "done") {
-        setStats(data.stats);
-        setPhase("done");
-        es.close();
-      } else if (data.type === "error") {
-        setPhase("error");
-        es.close();
-      }
-    };
+    function connect() {
+      const es = new EventSource(`${API_BASE}/api/crawl/${id}/stream`);
+      esRef.current = es;
 
-    es.onerror = () => {
-      setPhase("error");
-      es.close();
-    };
+      es.onmessage = (e) => {
+        errorCount = 0; // reset on successful message
+        const data = JSON.parse(e.data);
+        if (data.type === "progress") {
+          setLogs((l) => [...l, data.message]);
+        } else if (data.type === "done") {
+          setStats(data.stats);
+          setPhase("done");
+          es.close();
+        } else if (data.type === "error") {
+          setPhase("error");
+          es.close();
+        }
+      };
+
+      es.onerror = () => {
+        es.close();
+        errorCount++;
+        if (errorCount >= 3) {
+          // 3 consecutive failures — poll for report instead
+          setLogs((l) => [...l, "⚠️  Connection lost — checking for report…"]);
+          pollForReport(id);
+        } else {
+          // Transient error — reconnect after 2s
+          setTimeout(connect, 2000);
+        }
+      };
+    }
+
+    connect();
+  }
+
+  async function pollForReport(id) {
+    for (let i = 0; i < 10; i++) {
+      await new Promise((r) => setTimeout(r, 3000));
+      try {
+        const res = await fetch(`${API_BASE}/api/crawl/${id}/status`);
+        const data = await res.json();
+        if (data.status === "done" || data.status === "stopped") {
+          setStats(data.stats);
+          setPhase("done");
+          return;
+        } else if (data.status === "error") {
+          setPhase("error");
+          return;
+        }
+      } catch { /* keep polling */ }
+    }
+    setPhase("error");
   }
 
   async function handleStop() {
